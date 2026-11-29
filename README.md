@@ -172,6 +172,18 @@ cd ~/rpi-promo-tv && git pull && sudo ./install.sh && sudo reboot
 
 Името и паролата на мрежата, файловете и настройките се запазват.
 
+## Демо на компютър или виртуална машина
+
+На обикновен компютър или виртуална машина с Debian/Ubuntu и десктоп (например VMware) може да се види как работи, без Raspberry Pi. „Телевизорът“ е прозорец на екрана, а менюто се управлява с клавиатурата (Enter, стрелките, Esc). Wi-Fi мрежата, HDMI-CEC и защитата на картата работят само на Пи-то.
+
+```bash
+sudo apt-get install -y git
+git clone https://github.com/Krumqnkata/rpi-promo-tv.git
+bash rpi-promo-tv/demo/run-demo.sh
+```
+
+Скриптът създава три примерни файла и показва адреса на уеб панела. Данните са в `~/promotv-demo`.
+
 ## Разработка на компютър
 
 Уеб панелът може да се пусне и на Windows/Linux без Raspberry Pi. Плеърът и CEC се симулират:

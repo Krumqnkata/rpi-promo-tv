@@ -27,6 +27,7 @@ class App:
         self.menu = TvMenu(self)
         self.scheduler = Scheduler(self.state, self)
         self.cec.on_key = self.menu.on_key
+        self.player.on_key = self.menu.on_key
         self.cec.on_power = self._tv_power_changed
         self.last_power_source = None
         self._last_off = 0

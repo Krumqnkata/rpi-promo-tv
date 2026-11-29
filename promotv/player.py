@@ -37,6 +37,7 @@ class BasePlayer:
         self.loaded_mode = None
         self.idle_text = None    # ASS text shown when there is nothing to play
         self.output_on = True    # False = HDMI signal switched off
+        self.on_key = None       # callback(name) for keys pressed on a keyboard plugged into the Pi
         library.on_change.append(self.reload)
 
     # --- to be implemented ---
@@ -209,6 +210,11 @@ class MpvPlayer(BasePlayer):
                     self._fade_start_file()
                 elif event == "playback-restart":
                     self._fade_playback_restart()
+                elif event == "client-message":
+                    # input.conf: "UP script-message promotv-key up" -> same as the TV remote
+                    args = msg.get("args") or []
+                    if len(args) == 2 and args[0] == "promotv-key" and self.on_key:
+                        threading.Thread(target=self.on_key, args=(args[1],), daemon=True).start()
                 elif "request_id" in msg:
                     waiter = self._pending.pop(msg["request_id"], None)
                     if waiter:
