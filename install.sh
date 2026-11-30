@@ -55,8 +55,9 @@ mkdir -p "$APP_DIR" "$DATA_DIR"/{media,thumbs,tmp} /etc/promotv
 cp -r "$SRC/promotv" "$APP_DIR/"
 find "$APP_DIR" -name '__pycache__' -prune -exec rm -rf {} +
 if [[ -f /etc/promotv/mpv.conf ]]; then
-  # v1.4: zero-copy decoding (measured 65 % -> 0 % dropped frames). Only change the old default line.
-  sed -i 's/^hwdec=v4l2m2m-copy$/hwdec=v4l2m2m/' /etc/promotv/mpv.conf
+  # v1.4.0/1.4.1 switched to zero-copy "hwdec=v4l2m2m", which shows no video on a Pi 3B+.
+  # Put the working default back (only that exact line is changed).
+  sed -i 's/^hwdec=v4l2m2m$/hwdec=v4l2m2m-copy/' /etc/promotv/mpv.conf
 else
   cp "$SRC/deploy/mpv.conf" /etc/promotv/mpv.conf
 fi
