@@ -1,13 +1,12 @@
-"""Hybrid player: VLC plays the videos and pictures, mpv draws menus/messages.
+"""VLC player for the Raspberry Pi 3.
 
-Why: on a Raspberry Pi 3B+ mpv either drops ~65 % of the frames of a 1080p30 H.264 video
-(hardware decoding with copy-back) or shows no picture at all (zero-copy), while the
-Raspberry Pi build of VLC (drm_avcodec + drm_vout) plays it with 0 lost frames at ~18 % CPU.
+On a Pi 3B+ mpv either drops ~65 % of the frames of a 1080p30 H.264 video (hardware
+decoding with copy-back) or shows no picture at all (zero-copy). The Raspberry Pi build of
+VLC (drm_avcodec + drm_vout) plays the same video with 0 lost frames at ~16 % CPU.
 
-Only one program can own the screen (DRM master). Normally VLC owns it and mpv sits idle
-without a window. When the on-screen menu, a full-screen message or the "nothing to play"
-screen is needed, VLC is stopped (its position remembered) and mpv takes the screen; when
-that is over, VLC starts again where it stopped.
+VLC owns the screen all the time. Full-screen messages and the "nothing to play" screen are
+rendered to pictures and shown by VLC too. The on-screen menu (which needs mpv) is not
+available in this mode; everything is controlled from the web panel.
 """
 import logging
 import os
@@ -19,9 +18,9 @@ import threading
 import time
 from urllib.parse import unquote, urlparse
 
-from . import config
+from . import config, system
 from .media import media_type
-from .player import OVERLAY_ANNOUNCE, OVERLAY_FADE, OVERLAY_MENU, OVERLAY_TOAST, MpvPlayer
+from .player import OVERLAY_ANNOUNCE, BasePlayer
 
 log = logging.getLogger(__name__)
 
@@ -102,10 +101,6 @@ class VlcProcess:
         return True
 
     def stop(self):
-        if self.running() and log.isEnabledFor(logging.INFO):
-            import traceback
-            log.info("VLC stop requested by: %s", " <- ".join(
-                f"{f.name}:{f.lineno}" for f in reversed(traceback.extract_stack()[-6:-1])))
         with self._lock:
             if self._sock:
                 try:
@@ -177,81 +172,69 @@ class VlcProcess:
             self.position = float(t[0].strip())
 
 
-class HybridPlayer(MpvPlayer):
+class VlcPlayer(BasePlayer):
+    """Plays everything with VLC. Full-screen messages and the "nothing to play" screen are
+    rendered to PNG pictures (same design as before, via ffmpeg + libass) and shown by VLC,
+    so only one program ever drives the screen. There is no on-screen menu in this mode."""
+
+    has_osd = False
+
     def __init__(self, library, state):
         super().__init__(library, state)
         self.vlc = VlcProcess()
-        self._holds = set()          # reasons mpv must own the screen: "menu", "announce"
-        self._resume = None          # (file name, seconds) where VLC should continue
+        self._lock2 = threading.RLock()
+        self._resume = None          # (file name, seconds) to continue from
         self._paused = False
-        self._screen = None          # "vlc" | "mpv"
-        self._switch = threading.RLock()
-        self._ready = False          # vlc engine: the first reload has decided who owns the screen
-        threading.Thread(target=self._watch_vlc, name="vlc-watch", daemon=True).start()
+        self._card = None            # ASS text of a message / idle screen being shown, or None
+        self._announce = None        # ASS text of the full-screen message
+        self._showing = None         # "playlist" | "card" | None
 
-    # ---------- engine ----------
-    def engine(self):
-        return "vlc" if self.state.get("engine") == "vlc" and VlcProcess.available() else "mpv"
-
-    def _fade_enabled(self):
-        return self.engine() == "mpv" and super()._fade_enabled()
-
+    # ---------- lifecycle ----------
     def start(self):
-        super().start()   # mpv supervisor: starts mpv only when _mpv_should_run()
         threading.Thread(target=self.reload, name="vlc-first-load", daemon=True).start()
+        threading.Thread(target=self._watch, name="vlc-watch", daemon=True).start()
 
-    # ---------- screen ownership ----------
-    def _need_mpv(self):
-        return bool(self._holds) or not self.files
+    def _watch(self):
+        """Keep the cached position fresh and restart VLC if it crashes."""
+        while True:
+            time.sleep(1)
+            try:
+                with self._lock2:
+                    if not self.output_on or self._showing is None:
+                        continue
+                    if self.vlc.running():
+                        if self._showing == "playlist":
+                            self.vlc.refresh()
+                            if self.vlc.current in self.files:
+                                self._resume = (self.vlc.current, self.vlc.position)
+                    else:
+                        log.warning("VLC stopped unexpectedly - restarting")
+                        self._show()
+            except Exception:  # noqa: BLE001
+                log.exception("VLC watch failed")
 
-    def _mpv_should_run(self):
-        """mpv runs only when it has to own the screen (menu, message, nothing to play)
-        or when mpv is the chosen engine. Only one program can drive the HDMI output."""
+    def _remember(self):
+        if self._showing == "playlist" and self.vlc.running():
+            self.vlc.refresh()
+            if self.vlc.current in self.files:
+                self._resume = (self.vlc.current, self.vlc.position)
+
+    def _show(self):
+        """Start VLC with what should be on the screen right now."""
+        self._remember()
+        self.vlc.stop()
+        self._showing = None
         if not self.output_on:
-            return False
-        if self.engine() == "mpv" or self._screen == "mpv-fallback":
-            return True
-        return self._ready and self._screen == "mpv"
-
-    def _wait_mpv(self, timeout=8):
-        end = time.time() + timeout
-        while self.sock is None and time.time() < end:
-            time.sleep(0.1)
-        return self.sock is not None
-
-    def _apply_screen(self):
-        with self._switch:
-            if not self.output_on:
+            return
+        st = self.state.get()
+        if self._announce or not self.files:
+            card = self._announce or self.idle_text
+            if not card:
                 return
-            if self._need_mpv():
-                if self.vlc.running():
-                    self.vlc.refresh()
-                    if self.vlc.current in self.files:
-                        self._resume = (self.vlc.current, self.vlc.position)
-                    self.vlc.stop()
-                self._screen = "mpv"
-                self._output_event.set()           # let the supervisor start mpv
-                if not self._wait_mpv():
-                    log.error("mpv did not start")
-                    return
-                if "menu" in self._holds and self._resume and "announce" not in self._holds:
-                    # frozen frame of the current file behind the menu
-                    name, pos = self._resume
-                    self.cmd("loadfile", self.library.path(name), "replace", -1, f"start={pos:.1f},pause=yes")
-                else:
-                    self.cmd("stop")
-                self._update_idle()
-            elif self._screen != "vlc" or not self.vlc.running():
-                self._screen = "switching"
-                self._stop_mpv()                   # free the screen for VLC
-                for _ in range(30):
-                    if self.sock is None:
-                        break
-                    time.sleep(0.1)
-                time.sleep(0.3)
-                self._start_vlc()
-
-    def _start_vlc(self):
+            png = render_card(card, os.path.join(config.RUN_DIR, "card.png"))
+            if png and self.vlc.start([png], True, 1, st["volume"]):
+                self._showing = "card"
+            return
         files = list(self.files)
         start = 0.0
         if self._resume and self._resume[0] in files:
@@ -259,141 +242,84 @@ class HybridPlayer(MpvPlayer):
             files = files[i:] + files[:i]
             if media_type(self._resume[0]) == "video":
                 start = self._resume[1]
-        st = self.state.get()
-        ok = self.vlc.start([self.library.path(f) for f in files], self.loaded_mode == "single",
-                            st["image_duration"], st["volume"], start, self._paused)
-        if ok:
-            self._screen = "vlc"
-        else:
-            log.error("VLC failed - falling back to mpv for now")
-            self._screen = "mpv-fallback"
-            self._output_event.set()
-
-    def _watch_vlc(self):
-        """Keep the cached position fresh and restart VLC if it crashes."""
-        while True:
-            time.sleep(1)
-            try:
-                if self._screen == "vlc":
-                    if self.proc and self.proc.poll() is None:
-                        log.info("mpv still running while VLC owns the screen - stopping it")
-                        self._stop_mpv()
-                    if self.vlc.running():
-                        self.vlc.refresh()
-                        if self.vlc.current in self.files:
-                            self._resume = (self.vlc.current, self.vlc.position)
-                    elif self.output_on and not self._holds:
-                        log.warning("VLC stopped unexpectedly - restarting")
-                        with self._switch:
-                            self._start_vlc()
-            except Exception:  # noqa: BLE001
-                log.exception("VLC watch failed")
+        if self.vlc.start([self.library.path(f) for f in files], self.loaded_mode == "single",
+                          st["image_duration"], st["volume"], start, self._paused):
+            self._showing = "playlist"
 
     # ---------- playlist ----------
     def reload(self):
-        if self.engine() == "mpv":
-            with self._switch:
-                if self.vlc.running():
-                    self.vlc.stop()
-                self._screen = "mpv"
-                self._output_event.set()
-            return super().reload()
-        with self._switch:
-            if self._screen == "mpv-fallback":
-                return super().reload()
+        with self._lock2:
             mode, files = self.build_list()
-            self._ready = True
-            # Nothing to do if the same files are playing (for shuffle the order does not matter).
-            same = mode == self.loaded_mode and set(files) == set(self.files) and self._screen == "vlc" \
+            same = mode == self.loaded_mode and set(files) == set(self.files) and self._showing == "playlist" \
                 and self.vlc.running() and (mode == "shuffle" or files == self.files)
             if same:
                 return
-            cur = self.current()
-            if self.vlc.running():
-                self.vlc.refresh()
-                cur = self.vlc.current
-                self._resume = (cur, self.vlc.position) if cur in files else None
-                self.vlc.stop()
-                self._screen = None
-            elif self._resume and self._resume[0] not in files:
+            self._remember()
+            if self._resume and self._resume[0] not in files:
                 self._resume = None
             self.files, self.loaded_mode = files, mode
             if mode == "single" and files:
                 self._resume = (files[0], 0.0)
-            if self._screen == "vlc" or self._need_mpv():
-                self._apply_screen()
-            elif self._screen != "mpv":
-                self._apply_screen()
+            self._show()
 
     def current(self):
-        if self.engine() == "mpv":
-            return super().current()
-        if self._screen == "vlc" and self.vlc.running():
+        if self._showing == "playlist" and self.vlc.running():
             return self.vlc.current
-        return self._resume[0] if self._resume else None
+        return None
 
     def is_paused(self):
-        return super().is_paused() if self.engine() == "mpv" else self._paused
+        return self._paused
 
     def set_pause(self, value):
-        if self.engine() == "mpv":
-            return super().set_pause(value)
         self._paused = bool(value)
-        if self.vlc.running():
+        if self._showing == "playlist" and self.vlc.running():
             self.vlc.refresh()
             if (self.vlc.state == "paused") != self._paused:
                 self.vlc.command("pause")
 
     def _step(self, delta):
-        if not self.files:
-            return
-        if self._screen == "vlc" and self.vlc.running():
+        if self._showing == "playlist" and self.vlc.running():
             self.vlc.command("next" if delta > 0 else "prev")
-            return
-        cur = self._resume[0] if self._resume and self._resume[0] in self.files else self.files[0]
-        self._resume = (self.files[(self.files.index(cur) + delta) % len(self.files)], 0.0)
-        if self._screen == "mpv" and "menu" in self._holds:
-            self._apply_screen()   # update the frozen frame
 
     def next(self):
-        return super().next() if self.engine() == "mpv" else self._step(1)
+        self._step(1)
 
     def prev(self):
-        return super().prev() if self.engine() == "mpv" else self._step(-1)
+        self._step(-1)
 
     def jump_to(self, name):
-        if self.engine() == "mpv" or self.loaded_mode == "single":
-            return super().jump_to(name)
-        if name not in self.files:
-            return
-        with self._switch:
+        with self._lock2:
+            if self.loaded_mode == "single":
+                self.state.set(single_file=name)
+                self.loaded_mode = None   # force a restart with the new file
+                return self.reload()
+            if name not in self.files:
+                return
+            self._remember()
             self._resume = (name, 0.0)
             self._paused = False
-            if self.vlc.running():
-                self.vlc.stop()
-                self._screen = None
-            self._apply_screen()
+            self._showing = None
+            self._show()
 
     def set_volume(self, vol):
-        super().set_volume(vol)
         if self.vlc.running():
             self.vlc.command(f"volume {int(int(vol) * 256 / 100)}")
 
     def set_image_duration(self, sec):
-        super().set_image_duration(sec)
-        if self.engine() == "vlc" and self.vlc.running():
-            with self._switch:   # VLC reads it only at start
-                self.vlc.refresh()
-                self._resume = (self.vlc.current, self.vlc.position)
-                self.vlc.stop()
-                self._screen = None
-                self._apply_screen()
+        with self._lock2:   # VLC reads it only at start
+            if self._showing == "playlist":
+                self._show()
 
     def screenshot(self, path):
-        if self.engine() == "mpv" or self._screen != "vlc":
-            return super().screenshot(path)
+        if self._showing == "card":
+            try:
+                shutil.copyfile(os.path.join(config.RUN_DIR, "card.png"), path)
+                return True
+            except OSError:
+                return False
+        self._remember()
         name, pos = self._resume or (None, 0)
-        if not name:
+        if not name or self._showing != "playlist":
             return False
         seek = ["-ss", f"{pos:.1f}"] if media_type(name) == "video" else []
         r = subprocess.run(["ffmpeg", "-v", "error", "-y", *seek, "-i", self.library.path(name),
@@ -401,42 +327,73 @@ class HybridPlayer(MpvPlayer):
         return r.returncode == 0 and os.path.isfile(path)
 
     def set_output(self, on):
-        if self.engine() == "mpv":
-            return super().set_output(on)
-        if not on:
-            with self._switch:
-                if self.vlc.running():
-                    self.vlc.refresh()
-                    self._resume = (self.vlc.current, self.vlc.position)
-                    self.vlc.stop()
-                self._screen = None
-            super().set_output(False)
-            self._resume_file = None   # the hybrid player resumes by itself
-        else:
-            super().set_output(True)
-            threading.Thread(target=self._apply_screen, daemon=True).start()
+        on = bool(on)
+        if on == self.output_on:
+            return
+        with self._lock2:
+            if not on:
+                self._remember()
+                self.vlc.stop()
+                self._showing = None
+                self.output_on = False
+                time.sleep(0.5)
+                system.hdmi_power(False)
+            else:
+                system.hdmi_power(True)
+                self.output_on = True
+                self._show()
 
-    def _on_mpv_connect(self):
-        if self.engine() == "mpv" or self._screen == "mpv-fallback":
-            super()._on_mpv_connect()
-        # vlc engine: keep the playlist state, mpv is only the screen for menus/messages
+    # ---------- full-screen cards ----------
+    def overlay(self, oid, ass_text, z=0):
+        """Only the full-screen message matters here; menus, notices and fades need mpv."""
+        if oid != OVERLAY_ANNOUNCE:
+            return
+        with self._lock2:
+            if ass_text == self._announce:
+                return
+            self._announce = ass_text
+            self._show()
+
+    def set_idle_text(self, text):
+        self.idle_text = text
+        with self._lock2:
+            if self._showing == "card" and not self._announce:
+                self._show()
 
     def status(self):
         s = super().status()
-        s["engine"] = self.engine()
+        s["engine"] = "vlc"
         return s
 
-    # ---------- OSD ----------
-    def overlay(self, oid, ass_text, z=0):
-        if self.engine() == "mpv":
-            return super().overlay(oid, ass_text, z)
-        if oid in (OVERLAY_TOAST, OVERLAY_FADE) and self._screen == "vlc":
-            return   # short notices are not worth interrupting the video
-        super().overlay(oid, ass_text, z)
-        hold = {OVERLAY_MENU: "menu", OVERLAY_ANNOUNCE: "announce"}.get(oid)
-        if hold and (hold in self._holds) != bool(ass_text):
-            if ass_text:
-                self._holds.add(hold)
-            else:
-                self._holds.discard(hold)
-            threading.Thread(target=self._apply_screen, daemon=True).start()
+
+_ASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,40,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def render_card(ass_events, out_path):
+    """Render our ASS events (one per line) into a 1920x1080 PNG with ffmpeg/libass."""
+    ass_path = out_path[:-4] + ".ass"
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(_ASS_HEADER)
+        for i, ev in enumerate(ass_events.split("\n")):
+            f.write(f"Dialogue: {i},0:00:00.00,0:10:00.00,Default,,0,0,0,,{ev}\n")
+    esc = ass_path.replace("\\", "/").replace(":", "\\:")
+    r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=1920x1080:d=1",
+                        "-vf", f"ass={esc}", "-frames:v", "1", out_path], capture_output=True, timeout=60)
+    if r.returncode != 0:
+        log.error("Rendering the screen picture failed: %s", r.stderr.decode(errors="replace")[-300:])
+        return None
+    os.chmod(out_path, 0o644)
+    return out_path

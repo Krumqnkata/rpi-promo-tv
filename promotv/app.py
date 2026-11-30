@@ -43,8 +43,13 @@ class App:
         if config.DEV:
             self.player = FakePlayer(self.library, self.state)
         else:
-            from .vlc import HybridPlayer
-            self.player = HybridPlayer(self.library, self.state)
+            from .player import MpvPlayer
+            from .vlc import VlcPlayer, VlcProcess
+            if self.state.get("engine") == "vlc" and VlcProcess.available():
+                self.player = VlcPlayer(self.library, self.state)
+            else:
+                self.player = MpvPlayer(self.library, self.state)
+        log.info("Player: %s", type(self.player).__name__)
         self.cec = FakeCec() if config.DEV else make_cec()
         self.menu = TvMenu(self)
         self.scheduler = Scheduler(self.state, self)
@@ -180,6 +185,9 @@ class App:
             raise ValueError("Невалиден плеър")
         self.state.set(image_duration=dur, volume=vol, fade=fade, fade_duration=fade_dur,
                        power_off_mode=power_mode, nightly_reboot=nightly, engine=engine)
+        if engine != st["engine"]:
+            log.info("Player changed to %s - restarting the program", engine)
+            system.system_action("restart")
         self.player.set_image_duration(dur)
         self.player.set_volume(vol)
         mode = data.get("mode", st["mode"])
@@ -236,7 +244,7 @@ class App:
             until_text = "до " + datetime.fromtimestamp(a["until"]).strftime("%H:%M")
         self.player.overlay(OVERLAY_ANNOUNCE, announcement_card(a["text"], a["style"], until_text), z=2)
         # Pause the video (and its sound) under the message; resume when it is removed.
-        if not self.player.is_paused():
+        if getattr(self.player, "has_osd", True) and not self.player.is_paused():
             self.player.set_pause(True)
             self._paused_for_announcement = True
 

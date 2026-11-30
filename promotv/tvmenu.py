@@ -179,6 +179,8 @@ class TvMenu:
             self.toast("Пауза" if p.is_paused() else "Възпроизвеждане ►")
 
     def open(self, screen, sel=0):
+        if not getattr(self.app.player, "has_osd", True):
+            return   # VLC mode: no on-screen menu, the remote only does next/previous/pause
         self.screen, self.sel, self.scroll = screen, sel, 0
         self.render()
 
