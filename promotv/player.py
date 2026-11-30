@@ -115,7 +115,7 @@ class MpvPlayer(BasePlayer):
             log.error("mpv is not installed")
             return
         while True:
-            while not self.output_on:
+            while not self._mpv_should_run():
                 self._output_event.wait()
                 self._output_event.clear()
             try:
@@ -128,8 +128,7 @@ class MpvPlayer(BasePlayer):
             if self._connect():
                 reader = threading.Thread(target=self._read_loop, name="mpv-ipc", daemon=True)
                 reader.start()
-                self.loaded_mode = None
-                self.files = []
+                self._on_mpv_connect()
                 self._overlays.pop(OVERLAY_FADE, None)
                 self._overlays_restore()
                 self.reload()
@@ -144,11 +143,28 @@ class MpvPlayer(BasePlayer):
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-            if not self.output_on:
-                log.info("mpv stopped (HDMI output off)")
+            if not self._mpv_should_run():
+                log.info("mpv stopped (%s)", "HDMI output off" if not self.output_on else "screen given to VLC")
                 continue
             log.warning("mpv exited (code %s), restarting in 3 s", self.proc.returncode)
             time.sleep(3)
+
+    def _on_mpv_connect(self):
+        """A fresh mpv has nothing loaded: forget what we think is playing."""
+        self.loaded_mode = None
+        self.files = []
+
+    def _mpv_should_run(self):
+        """Whether the mpv process should be running (overridden by the hybrid player)."""
+        return self.output_on
+
+    def _stop_mpv(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
 
     def set_output(self, on):
         """Switch the HDMI signal off (stops mpv, blanks the console) or back on."""
@@ -158,12 +174,7 @@ class MpvPlayer(BasePlayer):
         if not on:
             self._resume_file = self.current()
             self.output_on = False
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
+            self._stop_mpv()
             time.sleep(0.5)
             system.hdmi_power(False)
         else:

@@ -75,7 +75,7 @@ def create_web(app):
                          "date": nxt[1].strftime("%d.%m")} if nxt else None,
             },
             "settings": {k: st[k] for k in ("mode", "single_file", "image_duration", "volume",
-                                            "fade", "fade_duration", "power_off_mode", "nightly_reboot")},
+                                            "fade", "fade_duration", "power_off_mode", "nightly_reboot", "engine")},
             "announcement": st["announcement"],
             "nightly": {"last": st["nightly_last"], "safe": app.nightly_reboot_safe()},
             "disk": system.disk_usage(),

@@ -47,6 +47,8 @@ DEFAULT_STATE = {
     "fade": True,
     "fade_duration": 0.6,
     "power_off_mode": "auto",
+    # vlc = smooth video on a Pi 3 (no fades); mpv = fades, but 1080p video stutters on a Pi 3
+    "engine": "vlc",
     # Reboot every night, only while the TV is (and stays) off.
     "nightly_reboot": {"enabled": False, "time": "03:30"},
     "nightly_last": None,
@@ -99,6 +101,8 @@ class State:
             merged["schedule"] = copy.deepcopy(DEFAULT_STATE["schedule"])
         if merged["mode"] not in MODES:
             merged["mode"] = "all"
+        if merged["engine"] not in ("vlc", "mpv"):
+            merged["engine"] = "vlc"
         if merged["power_off_mode"] not in POWER_OFF_MODES:
             merged["power_off_mode"] = "auto"
         self._data = merged

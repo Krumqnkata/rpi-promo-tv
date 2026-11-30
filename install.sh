@@ -47,7 +47,17 @@ else
     fonts-dejavu-core dnsmasq-base network-manager fake-hwclock
   # Needed later for the read-only system (installed now, while there is internet).
   apt-get install -y overlayroot || echo "overlayroot не е наличен – raspi-config ще опита сам."
+  # VLC plays 1080p H.264 smoothly on a Pi 3 (Raspberry Pi build: drm_avcodec + drm_vout)
+  apt-get install -y --no-install-recommends vlc-bin vlc-plugin-base vlc-plugin-video-output     || echo "VLC не можа да се инсталира – ще се използва mpv."
 fi
+
+# Unprivileged user for VLC (it refuses to run as root)
+if ! id promotv >/dev/null 2>&1; then
+  useradd --system --no-create-home --shell /usr/sbin/nologin promotv
+fi
+for g in video render audio input; do
+  getent group "$g" >/dev/null && usermod -aG "$g" promotv
+done
 
 say "Копиране на програмата в $APP_DIR"
 rm -rf "$APP_DIR/promotv"
@@ -102,7 +112,7 @@ if [[ -f $CMD ]]; then
   cp -n "$CMD" "$CMD.promotv-backup" || true
   orig="$(head -n1 "$CMD")"
   line="$orig"
-  for opt in consoleblank=0 logo.nologo vt.global_cursor_default=0; do
+  for opt in quiet consoleblank=0 logo.nologo vt.global_cursor_default=0; do
     [[ " $line " == *" $opt "* ]] || line="$line $opt"
   done
   # Force 1080p on HDMI even when the TV is in standby at boot (D = force enable).

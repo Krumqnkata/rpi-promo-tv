@@ -7,14 +7,31 @@ from datetime import datetime, timedelta
 from . import __version__, config, scheduler, system
 from .cec import FakeCec, make_cec
 from .media import Library
-from .player import OVERLAY_ANNOUNCE, FakePlayer, MpvPlayer
+from .player import OVERLAY_ANNOUNCE, FakePlayer
 from .scheduler import Scheduler
 from .tvmenu import TvMenu, announcement_card, test_card
 
 log = logging.getLogger(__name__)
 
 BACKUP_KEYS = ("mode", "single_file", "image_duration", "volume", "fade", "fade_duration", "power_off_mode",
-               "nightly_reboot")
+               "nightly_reboot", "engine")
+
+
+def _clear_console():
+    """Hide old boot messages on the HDMI console (visible for a moment when players switch)."""
+    if config.DEV:
+        return
+    try:
+        # Kernel messages (e.g. "Undervoltage detected!") must not be printed on the TV.
+        with open("/proc/sys/kernel/printk", "w") as f:
+            f.write("1 4 1 3")
+    except OSError:
+        pass
+    try:
+        with open("/dev/tty1", "w") as tty:
+            tty.write("[2J[H[?25l")
+    except OSError:
+        pass
 
 
 class App:
@@ -23,7 +40,11 @@ class App:
         system.restore_clock()
         self.state = config.State()
         self.library = Library(self.state)
-        self.player = (FakePlayer if config.DEV else MpvPlayer)(self.library, self.state)
+        if config.DEV:
+            self.player = FakePlayer(self.library, self.state)
+        else:
+            from .vlc import HybridPlayer
+            self.player = HybridPlayer(self.library, self.state)
         self.cec = FakeCec() if config.DEV else make_cec()
         self.menu = TvMenu(self)
         self.scheduler = Scheduler(self.state, self)
@@ -36,6 +57,7 @@ class App:
         self._paused_for_announcement = False
 
     def start(self):
+        _clear_console()
         self.player.set_idle_text(self.idle_screen())
         self.player.start()
         self.cec.start()
@@ -153,8 +175,11 @@ class App:
             scheduler.parse_hm(nightly["time"])
         except (AttributeError, ValueError):
             raise ValueError("Невалиден час за нощния рестарт")
+        engine = data.get("engine", st["engine"])
+        if engine not in ("vlc", "mpv"):
+            raise ValueError("Невалиден плеър")
         self.state.set(image_duration=dur, volume=vol, fade=fade, fade_duration=fade_dur,
-                       power_off_mode=power_mode, nightly_reboot=nightly)
+                       power_off_mode=power_mode, nightly_reboot=nightly, engine=engine)
         self.player.set_image_duration(dur)
         self.player.set_volume(vol)
         mode = data.get("mode", st["mode"])

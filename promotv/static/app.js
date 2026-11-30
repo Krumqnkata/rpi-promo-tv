@@ -445,6 +445,7 @@ async function loadPlayback() {
   const s = (await api("/api/status")).settings;
   const fl = (await api("/api/files")).files;
   $$("input[name=mode]").forEach((r) => (r.checked = r.value === s.mode));
+  $$("input[name=engine]").forEach((r) => (r.checked = r.value === s.engine));
   $("#singleFile").replaceChildren(...fl.map((f) => el("option", { value: f.name, selected: f.name === s.single_file }, f.name)));
   $("#singleField").classList.toggle("hidden", s.mode !== "single");
   $("#imageDuration").value = s.image_duration;
@@ -467,6 +468,7 @@ $("#savePlayback").addEventListener("click", async () => {
       mode, single_file: mode === "single" ? $("#singleFile").value : null,
       image_duration: parseInt($("#imageDuration").value, 10), volume: parseInt($("#volume").value, 10),
       fade: $("#fade").checked, fade_duration: parseFloat($("#fadeDuration").value),
+      engine: ($("input[name=engine]:checked") || {}).value || "vlc",
     } });
     toast("Запазено.");
     refreshStatus();
