@@ -50,6 +50,12 @@
     <li id="chipSched">График: изключен</li>
   </ul>
 
+  <div class="announce-on hidden" id="announceActive">
+    <div><b>На екрана е съобщение</b><span id="announceText"></span></div>
+    <button class="btn" id="announceClear">Махни</button>
+  </div>
+  <button class="btn block announce-btn" id="announceBtn">Покажи съобщение на екрана</button>
+
   <div class="notice danger hidden" id="dataWarn">Защитата на картата е включена, но папката с файловете не е достъпна за запис. Качените файлове и настройките ще се изгубят при рестарт. Изключете защитата от „Настройки“.</div>
   <div class="notice hidden" id="healthWarn"></div>
   <div class="notice warn hidden" id="timeWarn">Часът на устройството не е сверен след включване. Отворете панела от браузъра на телефона и той ще се свери сам.</div>
@@ -163,6 +169,27 @@
     </div>
 
     <div class="group">
+      <h2>Нощен рестарт</h2>
+      <label class="row-toggle">
+        <span><b>Рестартирай всяка нощ</b><small>За стабилност при работа денонощно. Само когато телевизорът е изключен по графика и няма да се включва поне час. След рестарта телевизорът остава изключен.</small></span>
+        <input type="checkbox" class="switch" id="nightlyEnabled">
+      </label>
+      <div class="field">
+        <label for="nightlyTime">Час на рестарта</label>
+        <input type="time" id="nightlyTime">
+      </div>
+      <p class="hint" id="nightlyInfo"></p>
+      <button class="btn primary block" id="saveNightly">Запази</button>
+    </div>
+
+    <div class="group">
+      <h2>Обновяване на програмата</h2>
+      <p class="hint">На телефон или компютър с интернет изтеглете <b>github.com/Krumqnkata/rpi-promo-tv</b> → Code → Download ZIP. После се свържете с Wi-Fi мрежата на телевизора и качете ZIP файла тук. Не е нужен интернет на телевизора.</p>
+      <label class="btn">Избери ZIP файл<input type="file" id="updateFile" accept=".zip,application/zip" hidden></label>
+      <div class="update-box hidden" id="updateBox"></div>
+    </div>
+
+    <div class="group">
       <h2>Защита на SD картата</h2>
       <div class="protect" id="protectBox"></div>
       <p class="hint">Когато е включена, спирането на тока не може да повреди системата. Видеата и настройките се записват нормално. За обновяване на програмата я изключете временно. Всяка промяна рестартира Пи-то.</p>
@@ -207,6 +234,36 @@
     <div class="btn-row">
       <button value="cancel" class="btn">Отказ</button>
       <button value="ok" class="btn primary">Преименувай</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="announceDialog">
+  <form method="dialog">
+    <h3>Съобщение на екрана</h3>
+    <p class="hint">Показва се на целия екран върху видеата, докато го махнете или изтече времето. Видеото спира на пауза.</p>
+    <div class="field">
+      <label for="announceInput">Текст</label>
+      <textarea id="announceInput" rows="4" maxlength="400" placeholder="Например: Часовете след 12:00 днес са отменени."></textarea>
+    </div>
+    <div class="choices compact">
+      <label class="choice"><input type="radio" name="announceStyle" value="alert" checked><span><b>Важно</b><small>Червен фон</small></span></label>
+      <label class="choice"><input type="radio" name="announceStyle" value="info"><span><b>Информация</b><small>Тъмносин фон</small></span></label>
+    </div>
+    <div class="field">
+      <label for="announceMinutes">Колко време</label>
+      <select id="announceMinutes">
+        <option value="15">15 минути</option>
+        <option value="30">30 минути</option>
+        <option value="60" selected>1 час</option>
+        <option value="120">2 часа</option>
+        <option value="eod">До края на деня</option>
+        <option value="0">Докато не го махна</option>
+      </select>
+    </div>
+    <div class="btn-row">
+      <button value="cancel" class="btn">Отказ</button>
+      <button value="ok" class="btn primary">Покажи</button>
     </div>
   </form>
 </dialog>

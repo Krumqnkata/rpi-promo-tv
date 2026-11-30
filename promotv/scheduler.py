@@ -72,11 +72,25 @@ def next_event(schedule, now):
 
 
 class Scheduler:
+    BOOT_GUARD = 15 * 60    # seconds after start-up during which an unexpected "TV on" is corrected
+    GUARD_MAX = 3
+
     def __init__(self, state, tv):
         self.state = state
-        self.tv = tv            # object with power_on(source) / power_off(source)
+        self.tv = tv            # App: power_on(source) / power_off(source), .cec, .last_power_source
         self._last = None       # last desired state we acted on
         self._wake = threading.Event()
+        self._started = time.time()
+        self._guard_count = 0
+
+    def should_be_on(self, minutes_ahead=0):
+        """True if the schedule wants the TV on now or within the next `minutes_ahead` minutes.
+        None if the schedule is disabled."""
+        sched = self.state.get("schedule")
+        if not sched["enabled"]:
+            return None
+        now = datetime.fromtimestamp(system.now())
+        return any(desired_on(sched, now + timedelta(minutes=m)) for m in range(0, minutes_ahead + 1, 5))
 
     def start(self):
         threading.Thread(target=self._loop, name="scheduler", daemon=True).start()
@@ -88,7 +102,13 @@ class Scheduler:
         self._wake.set()
 
     def _loop(self):
-        time.sleep(5)  # let CEC start first
+        # Wait for CEC (max 40 s), otherwise the first command after a reboot would be lost.
+        cec = getattr(self.tv, "cec", None)
+        for _ in range(40):
+            if cec is None or cec.available:
+                break
+            time.sleep(1)
+        time.sleep(2)
         while True:
             try:
                 self._tick()
@@ -110,3 +130,18 @@ class Scheduler:
                 self.tv.power_on("schedule")
             else:
                 self.tv.power_off("schedule")
+        elif not want:
+            self._boot_guard()
+
+    def _boot_guard(self):
+        """Shortly after start-up (e.g. after the nightly reboot) the TV must stay off outside the
+        schedule. If it reports "on" and nobody turned it on by hand, switch it off again."""
+        if time.time() - self._started > self.BOOT_GUARD or self._guard_count >= self.GUARD_MAX:
+            return
+        if getattr(self.tv, "last_power_source", None) not in (None, "schedule", "guard"):
+            return  # someone used the panel / remote: respect that
+        cec = getattr(self.tv, "cec", None)
+        if cec is not None and cec.tv_power == "on":
+            self._guard_count += 1
+            log.warning("Boot guard: TV is on outside the schedule - turning it off (%d)", self._guard_count)
+            self.tv.power_off("guard")

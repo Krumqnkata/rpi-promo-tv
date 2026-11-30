@@ -18,6 +18,7 @@ OVERLAY_MENU = 1
 OVERLAY_IDLE = 2
 OVERLAY_TOAST = 3
 OVERLAY_FADE = 4
+OVERLAY_ANNOUNCE = 5   # z-order: fade/idle 0 < announcement 2 < menu 3 < toast 4
 
 
 def _black(alpha):

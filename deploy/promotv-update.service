@@ -1,0 +1,14 @@
+[Unit]
+Description=PromoTV: finish an update started from the web panel
+After=local-fs.target promotv-data.service network-online.target
+Wants=network-online.target
+Before=promotv.service
+ConditionPathExists=/var/lib/promotv/update/pending
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/promotv-update resume
+TimeoutStartSec=20min
+
+[Install]
+WantedBy=multi-user.target

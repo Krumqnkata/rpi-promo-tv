@@ -31,24 +31,40 @@ if [[ "$(findmnt -n -o FSTYPE /)" == "overlay" ]]; then
 fi
 PROTECT="${PROTECT:-1}"
 
-say "Инсталиране на пакети (може да отнеме няколко минути)"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y --no-install-recommends \
-  mpv ffmpeg cec-utils python3 python3-flask python3-qrcode \
-  fonts-dejavu-core dnsmasq-base network-manager fake-hwclock
-# Needed later for the read-only system (installed now, while there is internet).
-apt-get install -y overlayroot || echo "overlayroot не е наличен – raspi-config ще опита сам."
+if [[ "${OFFLINE:-0}" == 1 ]]; then
+  # Update from the web panel without internet: the packages must already be there.
+  say "Без интернет – пропускам пакетите"
+  for c in mpv ffmpeg cec-ctl cec-follower nmcli; do
+    command -v "$c" >/dev/null || { echo "Липсва $c – нужен е интернет за тази версия." >&2; exit 1; }
+  done
+  python3 -c "import flask, qrcode" || { echo "Липсват Python пакети – нужен е интернет." >&2; exit 1; }
+else
+  say "Инсталиране на пакети (може да отнеме няколко минути)"
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    mpv ffmpeg cec-utils v4l-utils python3 python3-flask python3-qrcode \
+    fonts-dejavu-core dnsmasq-base network-manager fake-hwclock
+  # Needed later for the read-only system (installed now, while there is internet).
+  apt-get install -y overlayroot || echo "overlayroot не е наличен – raspi-config ще опита сам."
+fi
 
 say "Копиране на програмата в $APP_DIR"
 rm -rf "$APP_DIR/promotv"
 mkdir -p "$APP_DIR" "$DATA_DIR"/{media,thumbs,tmp} /etc/promotv
 cp -r "$SRC/promotv" "$APP_DIR/"
 find "$APP_DIR" -name '__pycache__' -prune -exec rm -rf {} +
-[[ -f /etc/promotv/mpv.conf ]] || cp "$SRC/deploy/mpv.conf" /etc/promotv/mpv.conf
-cp "$SRC/deploy/promotv.service" "$SRC/deploy/promotv-data.service" /etc/systemd/system/
+if [[ -f /etc/promotv/mpv.conf ]]; then
+  # v1.4: zero-copy decoding (measured 65 % -> 0 % dropped frames). Only change the old default line.
+  sed -i 's/^hwdec=v4l2m2m-copy$/hwdec=v4l2m2m/' /etc/promotv/mpv.conf
+else
+  cp "$SRC/deploy/mpv.conf" /etc/promotv/mpv.conf
+fi
+cp "$SRC/deploy/promotv.service" "$SRC/deploy/promotv-data.service" "$SRC/deploy/promotv-update.service" \
+  /etc/systemd/system/
 install -m 755 "$SRC/deploy/promotv-data.sh" /usr/local/sbin/promotv-data
 install -m 755 "$SRC/deploy/promotv-protect.sh" /usr/local/sbin/promotv-protect
+install -m 755 "$SRC/deploy/promotv-update.sh" /usr/local/sbin/promotv-update
 
 say "Watchdog: автоматичен рестарт при забиване"
 mkdir -p /etc/systemd/system.conf.d
@@ -137,7 +153,7 @@ done < <(nmcli -t -f NAME,TYPE connection show)
 
 say "Стартиране на услугата"
 systemctl daemon-reload
-systemctl enable promotv-data.service promotv.service
+systemctl enable promotv-data.service promotv-update.service promotv.service
 # Free the HDMI console so mpv can use the screen.
 systemctl disable --now getty@tty1.service 2>/dev/null || true
 

@@ -47,6 +47,11 @@ DEFAULT_STATE = {
     "fade": True,
     "fade_duration": 0.6,
     "power_off_mode": "auto",
+    # Reboot every night, only while the TV is (and stays) off.
+    "nightly_reboot": {"enabled": False, "time": "03:30"},
+    "nightly_last": None,
+    # Full-screen message over everything: {"text": str, "style": "alert"|"info", "until": epoch|None}
+    "announcement": None,
     "schedule": {
         "enabled": False,
         # Monday .. Sunday

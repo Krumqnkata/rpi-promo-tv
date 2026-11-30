@@ -85,6 +85,56 @@ def test_card(ssid, url):
     return "\n".join(ev)
 
 
+def _wrap(text, width):
+    """Word-wrap each paragraph of `text` to `width` characters."""
+    lines = []
+    for para in str(text).splitlines() or [""]:
+        words, cur = para.split(), ""
+        for w in words:
+            while len(w) > width:              # very long word
+                if cur:
+                    lines.append(cur)
+                    cur = ""
+                lines.append(w[:width])
+                w = w[width:]
+            if not cur:
+                cur = w
+            elif len(cur) + 1 + len(w) <= width:
+                cur += " " + w
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines or [""]
+
+
+ANNOUNCE_STYLES = {
+    # background, accent (ASS &HBBGGRR&)
+    "alert": ("&H2B38E1&", "&HFFFFFF&", "Важно съобщение"),
+    "info": ("&H332217&", "&H00B4FF&", "Съобщение"),
+}
+
+
+def announcement_card(message, style="alert", until_text=None):
+    """Full-screen message drawn over the video (and over the idle screen)."""
+    bg, accent, title = ANNOUNCE_STYLES.get(style, ANNOUNCE_STYLES["alert"])
+    # biggest font size whose wrapped text fits in the free area (~1700 x 760 px)
+    for size in (130, 112, 96, 84, 72, 62, 54):
+        lines = _wrap(message, max(8, int(1700 / (size * 0.56))))
+        if len(lines) * size * 1.22 <= 760:
+            break
+    ev = [rect(0, 0, 1920, 1080, bg),
+          rect(110, 110, 12, 70, accent),
+          text(150, 108, title, 56, accent, bold=True)]
+    body = "\\N".join(esc(line) for line in lines)
+    ev.append(f"{{\\an5\\pos(960,590)\\fnDejaVu Sans\\fs{size}\\b1\\bord0\\shad0\\1c&HFFFFFF&\\q2}}{body}")
+    if until_text:
+        ev.append(text(1810, 990, until_text, 40, "&HDDDDDD&", align=9))
+    return "\n".join(ev)
+
+
 class TvMenu:
     def __init__(self, app):
         self.app = app
@@ -132,6 +182,11 @@ class TvMenu:
         self.screen, self.sel, self.scroll = screen, sel, 0
         self.render()
 
+    def _back_to(self, action):
+        """Return to the main menu with `action` selected (indices shift when items are added)."""
+        names = [a for a, _ in self._main_items()]
+        self.open("main", names.index(action) if action in names else 0)
+
     def close(self):
         self.screen = None
         self.app.player.overlay(OVERLAY_MENU, None)
@@ -152,7 +207,8 @@ class TvMenu:
     # ------------------------------------------------------------------ main
     def _main_items(self):
         p, st = self.app.player, self.app.state.get()
-        return [
+        extra = [("unannounce", "Махни съобщението от екрана")] if st.get("announcement") else []
+        return extra + [
             ("pause", "Продължи" if p.is_paused() else "Пауза"),
             ("next", "Следващ файл"),
             ("prev", "Предишен файл"),
@@ -180,7 +236,10 @@ class TvMenu:
         if key not in ("ok", "right"):
             return
         p = self.app.player
-        if action == "pause":
+        if action == "unannounce":
+            self.app.clear_announcement()
+            self.sel = 0
+        elif action == "pause":
             p.toggle_pause()
         elif action == "next":
             p.next()
@@ -213,7 +272,7 @@ class TvMenu:
     def _key_files(self, key):
         files = self._file_choices()
         if key in ("back", "left") or not files:
-            self.open("main", 3)
+            self._back_to("files")
             return
         self._move(key, len(files))
         if key in ("ok", "right"):
@@ -226,7 +285,7 @@ class TvMenu:
 
     def _key_time(self, key):
         if key == "back":
-            self.open("main", 6)
+            self._back_to("time")
             return
         f = self.time_fields
         if key == "left":
@@ -255,17 +314,17 @@ class TvMenu:
     # ------------------------------------------------------------------ info screens
     def _key_wifi(self, key):
         if key in ("back", "left", "ok"):
-            self.open("main", 7)
+            self._back_to("wifi")
 
     def _key_info(self, key):
         if key in ("back", "left", "ok"):
-            self.open("main", 8)
+            self._back_to("info")
 
     # ------------------------------------------------------------------ drawing
     def toast(self, message, seconds=2.5):
         x, y, w = 1920 - 80, 70, 40 + len(message) * 24
         ev = [rect(x - w, y - 10, w, 76, C_BG, "&H30&"), text(x - 20, y + 2, message, 44, align=9)]
-        self.app.player.overlay(OVERLAY_TOAST, "\n".join(ev), z=2)
+        self.app.player.overlay(OVERLAY_TOAST, "\n".join(ev), z=4)
         if self._toast_timer:
             self._toast_timer.cancel()
         self._toast_timer = threading.Timer(seconds, lambda: self.app.player.overlay(OVERLAY_TOAST, None))
@@ -276,7 +335,7 @@ class TvMenu:
         if self.screen is None:
             return
         ev = getattr(self, f"_draw_{self.screen}")()
-        self.app.player.overlay(OVERLAY_MENU, "\n".join(ev), z=1)
+        self.app.player.overlay(OVERLAY_MENU, "\n".join(ev), z=3)
 
     def _frame(self, title, height, width=1000, x=110, y=90):
         ev = [rect(x, y, width, height, C_BG, "&H18&"),

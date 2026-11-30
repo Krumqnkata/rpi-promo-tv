@@ -126,6 +126,7 @@ async function refreshStatus() {
   $("#timeWarn").classList.toggle("hidden", s.time.trusted);
   $("#dataWarn").classList.toggle("hidden", s.protection.data_persistent);
   renderHealth(s.health);
+  renderAnnouncement(s.announcement);
   $("#disk").textContent = fmtSize(s.disk.free) + " свободни";
 
   $$(".item").forEach((li) => li.classList.toggle("playing", li.dataset.name === p.current));
@@ -564,6 +565,11 @@ async function loadSettings() {
   $("#sysInfo").append(...healthFacts(st.health));
   $$("input[name=powerMode]").forEach((r) => (r.checked = r.value === st.settings.power_off_mode));
   renderProtection(st.protection);
+  $("#nightlyEnabled").checked = st.settings.nightly_reboot.enabled;
+  $("#nightlyTime").value = st.settings.nightly_reboot.time;
+  const [safe, reason] = st.nightly.safe;
+  $("#nightlyInfo").textContent = (st.nightly.last ? `Последна проверка: ${fmtDate(st.nightly.last)}. ` : "")
+    + `Ако беше сега: ${safe ? "би се рестартирал" : "би пропуснал"} (${reason}).`;
 }
 
 $("#saveWifi").addEventListener("click", async () => {
@@ -627,6 +633,108 @@ $$("[data-sys]").forEach((b) => b.addEventListener("click", async () => {
   try { await api("/api/system", { json: { action: b.dataset.sys } }); toast("Изпълнява се…"); }
   catch (e) { toast(e.message, true); }
 }));
+
+// ---------------------------------------------------------------- announcement
+function renderAnnouncement(a) {
+  const box = $("#announceActive");
+  box.classList.toggle("hidden", !a);
+  $("#announceBtn").classList.toggle("hidden", !!a);
+  if (!a) return;
+  box.classList.toggle("info", a.style === "info");
+  let until = "";
+  if (a.until) until = "  (до " + new Date(a.until * 1000).toLocaleTimeString("bg-BG", { hour: "2-digit", minute: "2-digit" }) + ")";
+  $("#announceText").textContent = "„" + a.text + "“" + until;
+}
+$("#announceBtn").addEventListener("click", () => {
+  const dlg = $("#announceDialog");
+  busy = true;
+  dlg.onclose = async () => {
+    busy = false;
+    if (dlg.returnValue !== "ok") return;
+    const text = $("#announceInput").value.trim();
+    if (!text) { toast("Напишете текст на съобщението.", true); return; }
+    let minutes = $("#announceMinutes").value;
+    if (minutes === "eod") {
+      const now = new Date(), end = new Date(now); end.setHours(23, 59, 0, 0);
+      minutes = Math.max(1, Math.round((end - now) / 60000));
+    }
+    try {
+      await api("/api/announcement", { json: { text, style: ($("input[name=announceStyle]:checked") || {}).value, minutes: Number(minutes) } });
+      toast("Съобщението е на екрана.");
+      refreshStatus();
+    } catch (e) { toast(e.message, true); }
+  };
+  dlg.returnValue = "";
+  dlg.showModal();
+  $("#announceInput").focus();
+});
+$("#announceClear").addEventListener("click", async () => {
+  try { await api("/api/announcement", { method: "DELETE" }); toast("Съобщението е махнато."); refreshStatus(); }
+  catch (e) { toast(e.message, true); }
+});
+
+// ---------------------------------------------------------------- nightly reboot
+$("#saveNightly").addEventListener("click", async () => {
+  try {
+    await api("/api/settings/playback", { json: { nightly_reboot: { enabled: $("#nightlyEnabled").checked, time: $("#nightlyTime").value || "03:30" } } });
+    toast("Запазено.");
+  } catch (e) { toast(e.message, true); }
+});
+
+// ---------------------------------------------------------------- update from the panel
+function updateBox(...children) {
+  const box = $("#updateBox");
+  box.classList.remove("hidden");
+  box.replaceChildren(...children);
+}
+$("#updateFile").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  const bar = el("i");
+  const label = el("span", {}, "Качване…");
+  updateBox(el("div", { class: "up-name" }, el("span", {}, file.name), label), el("div", { class: "bar" }, bar));
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/update/upload");
+  xhr.setRequestHeader("Content-Type", "application/zip");
+  xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) bar.style.width = Math.round(ev.loaded / ev.total * 100) + "%"; };
+  xhr.onerror = () => updateBox(el("p", {}, "Връзката прекъсна. Опитайте отново."));
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (err) { /* */ }
+    if (xhr.status !== 200) { updateBox(el("p", { class: "hint" }, d.error || `Грешка ${xhr.status}`)); return; }
+    const note = d.newer ? "" : (d.version === d.current ? " Това е същата версия." : " Внимание: това е по-стара версия.");
+    updateBox(
+      el("p", { style: "margin:0" }, el("b", {}, `Версия ${d.version}`), ` (сега: ${d.current}).${note}`),
+      el("p", { class: "hint" }, "Пи-то ще се рестартира 1–2 пъти, около 3–5 минути без картина. Не изключвайте захранването."),
+      el("button", { class: "btn primary block", onclick: startUpdate }, `Обнови до ${d.version}`));
+  };
+  xhr.send(file);
+});
+async function startUpdate() {
+  if (!confirm("Да започне ли обновяването? Пи-то ще се рестартира и панелът няма да работи няколко минути.")) return;
+  const from = status ? status.version : "";
+  try { await api("/api/update/start", { method: "POST" }); }
+  catch (e) { toast(e.message, true); return; }
+  const info = el("p", { style: "margin:0" }, "Обновява се… Тази страница ще провери сама кога Пи-то е готово.");
+  updateBox(info);
+  const t0 = Date.now();
+  const poll = setInterval(async () => {
+    try {
+      const s = await api("/api/status");
+      const u = await api("/api/update/status");
+      if (u.result || (s.version !== from && Date.now() - t0 > 30000)) {
+        clearInterval(poll);
+        const ok = u.result ? u.result.ok : true;
+        updateBox(el("p", { style: "margin:0" }, el("b", {}, ok ? `Готово – версия ${s.version}.` : "Обновяването не успя."),
+          ok ? "" : " Програмата работи със старата версия."), u.log ? el("pre", {}, u.log) : null);
+        refreshStatus();
+      }
+    } catch (e) {
+      info.textContent = `Пи-то се рестартира… (${Math.round((Date.now() - t0) / 1000)} сек)`;
+    }
+  }, 5000);
+}
 
 // ---------------------------------------------------------------- hint for captive-portal windows
 try {

@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from flask import Flask, Response, abort, jsonify, redirect, request, send_from_directory
 
-from . import __version__, config, scheduler, system
+from . import __version__, config, scheduler, system, updater
 from .media import date_status, media_type
 
 log = logging.getLogger(__name__)
@@ -75,7 +75,9 @@ def create_web(app):
                          "date": nxt[1].strftime("%d.%m")} if nxt else None,
             },
             "settings": {k: st[k] for k in ("mode", "single_file", "image_duration", "volume",
-                                            "fade", "fade_duration", "power_off_mode")},
+                                            "fade", "fade_duration", "power_off_mode", "nightly_reboot")},
+            "announcement": st["announcement"],
+            "nightly": {"last": st["nightly_last"], "safe": app.nightly_reboot_safe()},
             "disk": system.disk_usage(),
             "protection": system.protection_status(),
             "health": system.health(),
@@ -84,6 +86,59 @@ def create_web(app):
     @web.get("/api/ping")
     def ping():
         return jsonify({"ok": True})
+
+    # ---------------- announcement ----------------
+    @web.post("/api/announcement")
+    def announce():
+        data = request.get_json(force=True, silent=True) or {}
+        try:
+            app.set_announcement(data.get("text", ""), data.get("style", "alert"), int(data.get("minutes") or 0))
+        except (TypeError, ValueError) as e:
+            return err(str(e) if str(e) else "Невалидни данни")
+        return jsonify({"ok": True})
+
+    @web.delete("/api/announcement")
+    def unannounce():
+        app.clear_announcement()
+        return jsonify({"ok": True})
+
+    # ---------------- update from the panel ----------------
+    @web.post("/api/update/upload")
+    def update_upload():
+        os.makedirs(updater.UPDATE_DIR, exist_ok=True)
+        tmp = updater.ZIP_PATH + ".part"
+        written = 0
+        with open(tmp, "wb") as f:
+            while True:
+                chunk = request.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > updater.MAX_ZIP:
+                    return err("Файлът е твърде голям.", 413)
+                f.write(chunk)
+        os.replace(tmp, updater.ZIP_PATH)
+        try:
+            info = updater.prepare(updater.ZIP_PATH)
+        except ValueError as e:
+            return err(str(e))
+        return jsonify({"ok": True, "version": info["version"], "current": info["current"],
+                        "newer": info["newer"]})
+
+    @web.post("/api/update/start")
+    def update_start():
+        try:
+            updater.start()
+        except ValueError as e:
+            return err(str(e))
+        except Exception as e:  # noqa: BLE001
+            log.exception("update start failed")
+            return err(f"Обновяването не можа да започне: {e}", 500)
+        return jsonify({"ok": True})
+
+    @web.get("/api/update/status")
+    def update_status():
+        return jsonify(updater.status())
 
     @web.post("/api/time")
     def set_time():

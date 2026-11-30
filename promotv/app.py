@@ -2,18 +2,19 @@
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import __version__, config, scheduler, system
-from .cec import Cec, FakeCec
+from .cec import FakeCec, make_cec
 from .media import Library
-from .player import FakePlayer, MpvPlayer
+from .player import OVERLAY_ANNOUNCE, FakePlayer, MpvPlayer
 from .scheduler import Scheduler
-from .tvmenu import TvMenu, test_card
+from .tvmenu import TvMenu, announcement_card, test_card
 
 log = logging.getLogger(__name__)
 
-BACKUP_KEYS = ("mode", "single_file", "image_duration", "volume", "fade", "fade_duration", "power_off_mode")
+BACKUP_KEYS = ("mode", "single_file", "image_duration", "volume", "fade", "fade_duration", "power_off_mode",
+               "nightly_reboot")
 
 
 class App:
@@ -23,7 +24,7 @@ class App:
         self.state = config.State()
         self.library = Library(self.state)
         self.player = (FakePlayer if config.DEV else MpvPlayer)(self.library, self.state)
-        self.cec = (FakeCec if config.DEV else Cec)()
+        self.cec = FakeCec() if config.DEV else make_cec()
         self.menu = TvMenu(self)
         self.scheduler = Scheduler(self.state, self)
         self.cec.on_key = self.menu.on_key
@@ -32,6 +33,7 @@ class App:
         self.last_power_source = None
         self._last_off = 0
         self._power_seq = 0
+        self._paused_for_announcement = False
 
     def start(self):
         self.player.set_idle_text(self.idle_screen())
@@ -40,6 +42,8 @@ class App:
         self.scheduler.start()
         threading.Thread(target=self._date_watch, name="date-watch", daemon=True).start()
         threading.Thread(target=system.clock_saver, name="clock-saver", daemon=True).start()
+        threading.Thread(target=self._nightly_reboot, name="nightly-reboot", daemon=True).start()
+        self._show_announcement()
 
     def idle_screen(self):
         # No Wi-Fi password here: the screen faces customers. Staff find it in the
@@ -54,6 +58,10 @@ class App:
                 if self.player.output_on and self.player.needs_reload():
                     log.info("Playlist changed because of promotion dates")
                     self.player.reload()
+                a = self.state.get("announcement")
+                if a and a.get("until") and system.now() >= a["until"]:
+                    log.info("Announcement expired")
+                    self.clear_announcement()
             except Exception:  # noqa: BLE001
                 log.exception("date watch failed")
 
@@ -139,8 +147,14 @@ class App:
         power_mode = data.get("power_off_mode", st["power_off_mode"])
         if power_mode not in config.POWER_OFF_MODES:
             raise ValueError("Невалиден начин на изключване")
+        nightly = data.get("nightly_reboot", st["nightly_reboot"])
+        try:
+            nightly = {"enabled": bool(nightly.get("enabled")), "time": str(nightly.get("time", "03:30"))}
+            scheduler.parse_hm(nightly["time"])
+        except (AttributeError, ValueError):
+            raise ValueError("Невалиден час за нощния рестарт")
         self.state.set(image_duration=dur, volume=vol, fade=fade, fade_duration=fade_dur,
-                       power_off_mode=power_mode)
+                       power_off_mode=power_mode, nightly_reboot=nightly)
         self.player.set_image_duration(dur)
         self.player.set_volume(vol)
         mode = data.get("mode", st["mode"])
@@ -158,6 +172,102 @@ class App:
 
     def wifi_changed(self):
         self.player.set_idle_text(self.idle_screen())
+
+    # ---------- full-screen announcement ----------
+    def set_announcement(self, message, style="alert", minutes=0):
+        message = str(message).strip()
+        if not message:
+            raise ValueError("Напишете текст на съобщението.")
+        if len(message) > 400:
+            raise ValueError("Съобщението е твърде дълго (най-много 400 символа).")
+        if style not in ("alert", "info"):
+            style = "alert"
+        until = system.now() + int(minutes) * 60 if minutes and int(minutes) > 0 else None
+        self.state.set(announcement={"text": message, "style": style, "until": until})
+        log.info("Announcement shown (%s, %s min)", style, minutes or "until removed")
+        self._show_announcement()
+
+    def clear_announcement(self):
+        if self.state.get("announcement") is None:
+            return
+        self.state.set(announcement=None)
+        log.info("Announcement removed")
+        self.player.overlay(OVERLAY_ANNOUNCE, None)
+        if self._paused_for_announcement:
+            self._paused_for_announcement = False
+            self.player.set_pause(False)
+        if self.menu.screen == "main":
+            self.menu.render()
+
+    def _show_announcement(self):
+        a = self.state.get("announcement")
+        if not a:
+            return
+        if a.get("until") and system.now() >= a["until"]:
+            self.clear_announcement()
+            return
+        until_text = None
+        if a.get("until"):
+            until_text = "до " + datetime.fromtimestamp(a["until"]).strftime("%H:%M")
+        self.player.overlay(OVERLAY_ANNOUNCE, announcement_card(a["text"], a["style"], until_text), z=2)
+        # Pause the video (and its sound) under the message; resume when it is removed.
+        if not self.player.is_paused():
+            self.player.set_pause(True)
+            self._paused_for_announcement = True
+
+    # ---------- nightly reboot ----------
+    def _nightly_reboot(self):
+        """Reboot once a night at the chosen time, but only if the TV is off and will stay off
+        for at least the next hour. After the reboot the scheduler's boot guard keeps it off."""
+        while True:
+            time.sleep(30)
+            try:
+                self._nightly_tick()
+            except Exception:  # noqa: BLE001
+                log.exception("nightly reboot check failed")
+
+    def nightly_reboot_safe(self):
+        """(safe: bool, reason: str)"""
+        if not self.player.output_on:
+            return True, "HDMI сигналът е спрян"
+        on = self.scheduler.should_be_on(60)
+        if on is None:
+            if self.cec.tv_power == "standby":
+                return True, "телевизорът е изключен"
+            return False, "графикът е изключен и не е сигурно, че телевизорът е изключен"
+        if on:
+            return False, "телевизорът е (или скоро ще бъде) включен по графика"
+        if self.cec.tv_power == "on" and self.last_power_source not in (None, "schedule", "guard"):
+            return False, "телевизорът е включен ръчно"
+        return True, "телевизорът е изключен по графика"
+
+    def _nightly_tick(self):
+        st = self.state.get()
+        cfg = st["nightly_reboot"]
+        if not cfg.get("enabled"):
+            return
+        now = datetime.fromtimestamp(system.now())
+        today = now.date().isoformat()
+        if st.get("nightly_last") == today:
+            return
+        h, m = scheduler.parse_hm(cfg["time"])
+        target = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        if not (target <= now < target + timedelta(minutes=10)):
+            return
+        try:
+            with open("/proc/uptime") as f:
+                if float(f.read().split()[0]) < 3600:
+                    return   # just booted
+        except OSError:
+            pass
+        safe, reason = self.nightly_reboot_safe()
+        self.state.set(nightly_last=today)
+        if not safe:
+            log.warning("Nightly reboot skipped: %s", reason)
+            return
+        log.info("Nightly reboot (%s)", reason)
+        system.save_clock()
+        system.system_action("reboot")
 
     # ---------- backup ----------
     def backup(self):
