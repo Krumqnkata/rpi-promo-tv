@@ -228,8 +228,9 @@ class KernelCec(Cec):
     def supported(device="/dev/cec0"):
         return bool(shutil.which("cec-ctl") and shutil.which("cec-follower")) and __import__("os").path.exists(device)
 
-    def _ctl(self, *args, timeout=10):
-        cmd = ["cec-ctl", "-d", self.device, "-s", *args]
+    def _ctl(self, *args, timeout=10, info=False):
+        # -s skips the adapter info dump; _configure needs it to read the result
+        cmd = ["cec-ctl", "-d", self.device, *([] if info else ["-s"]), *args]
         try:
             return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
                                   encoding="utf-8", errors="replace").stdout
@@ -238,7 +239,7 @@ class KernelCec(Cec):
             return ""
 
     def _configure(self):
-        out = self._ctl("--playback", "--osd-name", self.osd_name)
+        out = self._ctl("--playback", "--osd-name", self.osd_name, info=True)
         m = _PHYS.search(out)
         if m and m.group(1) != "f.f.f.f":
             self.phys_addr = m.group(1)
